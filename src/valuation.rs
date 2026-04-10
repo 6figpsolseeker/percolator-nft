@@ -20,7 +20,7 @@ use solana_program::{
 use crate::{
     cpi::{read_position, verify_slab_owner},
     error::NftError,
-    state::{verify_pda_version, PositionNft, POSITION_NFT_LEN, POSITION_NFT_MAGIC},
+    state::{position_nft_pda, verify_pda_version, PositionNft, POSITION_NFT_LEN, POSITION_NFT_MAGIC},
 };
 
 /// Read a u64 from slab data at offset (checked).
@@ -103,6 +103,17 @@ pub fn process_get_position_value(_program_id: &Pubkey, accounts: &[AccountInfo]
     verify_pda_version(nft_state)?;
     if nft_state.slab != slab.key.to_bytes() {
         return Err(ProgramError::InvalidAccountData);
+    }
+
+    // ── PERC-9008: Verify PDA address matches expected derivation ──
+    // Consistency with Mint, Burn, SettleFunding, and TransferHook.
+    // Without this, any program-owned account with matching magic/version/slab
+    // fields could be substituted, returning fabricated valuation data that
+    // misleads downstream protocols (lenders, marketplaces) into mis-pricing.
+    let (expected_pda, _) = position_nft_pda(slab.key, nft_state.user_idx, _program_id);
+    if *nft_pda.key != expected_pda {
+        msg!("GetPositionValue rejected: PDA address does not match expected derivation");
+        return Err(NftError::InvalidNftPda.into());
     }
 
     // Read position from slab.
