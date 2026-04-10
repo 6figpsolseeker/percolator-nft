@@ -135,9 +135,15 @@ fn detect_layout(data: &[u8]) -> Result<SlabLayout, ProgramError> {
     }
 
     // Try V0 first (most common on devnet).
+    // PERC-9042: Use checked arithmetic to prevent overflow on 32-bit BPF.
     let v0_bitmap_bytes = max_accounts.div_ceil(8);
-    let v0_accounts_off = V0_BITMAP_OFF + v0_bitmap_bytes;
-    let v0_total = v0_accounts_off + max_accounts * V0_ACCOUNT_SIZE;
+    let v0_accounts_off = V0_BITMAP_OFF
+        .checked_add(v0_bitmap_bytes)
+        .ok_or(NftError::UnrecognizedSlabLayout)?;
+    let v0_total = max_accounts
+        .checked_mul(V0_ACCOUNT_SIZE)
+        .and_then(|prod| v0_accounts_off.checked_add(prod))
+        .ok_or(NftError::UnrecognizedSlabLayout)?;
 
     // PERC-9039: Use >= instead of == for layout size matching.
     // The original exact-match (==) breaks if Percolator adds even 1 byte
@@ -163,8 +169,13 @@ fn detect_layout(data: &[u8]) -> Result<SlabLayout, ProgramError> {
 
     // Try V1D.
     let v1d_bitmap_bytes = max_accounts.div_ceil(8);
-    let v1d_accounts_off = V1D_BITMAP_OFF + v1d_bitmap_bytes;
-    let v1d_total = v1d_accounts_off + max_accounts * V1D_ACCOUNT_SIZE;
+    let v1d_accounts_off = V1D_BITMAP_OFF
+        .checked_add(v1d_bitmap_bytes)
+        .ok_or(NftError::UnrecognizedSlabLayout)?;
+    let v1d_total = max_accounts
+        .checked_mul(V1D_ACCOUNT_SIZE)
+        .and_then(|prod| v1d_accounts_off.checked_add(prod))
+        .ok_or(NftError::UnrecognizedSlabLayout)?;
 
     if data.len() >= v1d_total && data.len() <= v1d_total + 64 {
         return Ok(SlabLayout {
@@ -184,8 +195,13 @@ fn detect_layout(data: &[u8]) -> Result<SlabLayout, ProgramError> {
 
     // Try V12_1 (upstream rebase — mainnet target).
     let v12_bitmap_bytes = max_accounts.div_ceil(8);
-    let v12_accounts_off = V12_1_BITMAP_OFF_LAYOUT + v12_bitmap_bytes;
-    let v12_total = v12_accounts_off + max_accounts * V12_1_ACCOUNT_SIZE_LAYOUT;
+    let v12_accounts_off = V12_1_BITMAP_OFF_LAYOUT
+        .checked_add(v12_bitmap_bytes)
+        .ok_or(NftError::UnrecognizedSlabLayout)?;
+    let v12_total = max_accounts
+        .checked_mul(V12_1_ACCOUNT_SIZE_LAYOUT)
+        .and_then(|prod| v12_accounts_off.checked_add(prod))
+        .ok_or(NftError::UnrecognizedSlabLayout)?;
 
     if data.len() >= v12_total && data.len() <= v12_total + 64 {
         return Ok(SlabLayout {
