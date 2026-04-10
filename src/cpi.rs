@@ -63,9 +63,13 @@ fn read_u16(data: &[u8], off: usize) -> Result<u16, ProgramError> {
 }
 
 /// Read a u32 from a byte slice at the given offset.
-fn read_u32(data: &[u8], off: usize) -> u32 {
-    let bytes: [u8; 4] = data[off..off + 4].try_into().unwrap();
-    u32::from_le_bytes(bytes)
+fn read_u32(data: &[u8], off: usize) -> Result<u32, ProgramError> {
+    let end = off.checked_add(4).ok_or(NftError::SlabDataTooShort)?;
+    if end > data.len() {
+        return Err(NftError::SlabDataTooShort.into());
+    }
+    let bytes: [u8; 4] = data[off..end].try_into().unwrap();
+    Ok(u32::from_le_bytes(bytes))
 }
 
 /// Read an i128 from a byte slice at the given offset.
@@ -312,7 +316,7 @@ pub fn read_position(slab_data: &[u8], user_idx: u16) -> Result<PositionData, Pr
             .unwrap(),
     );
 
-    let kind = read_u32(slab_data, acct_off + ACCT_KIND_OFF);
+    let kind = read_u32(slab_data, acct_off + ACCT_KIND_OFF)?;
     // PERC-9037: Read collateral as U128 lo-word. The capital field is a
     // Percolator U128 stored as [lo: u64, hi: u64]. We only use the lo-word,
     // which is correct for values < 2^64. Verify the hi-word is zero to detect
