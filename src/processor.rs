@@ -547,7 +547,7 @@ fn process_burn_position_nft(program_id: &Pubkey, accounts: &[AccountInfo]) -> P
 // Tag 5: EmergencyBurn
 // ═══════════════════════════════════════════════════════════════
 
-fn process_emergency_burn(_program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+fn process_emergency_burn(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let accounts_iter = &mut accounts.iter();
 
     let holder = next_account_info(accounts_iter)?; // 0: signer (NFT holder)
@@ -562,6 +562,12 @@ fn process_emergency_burn(_program_id: &Pubkey, accounts: &[AccountInfo]) -> Pro
         return Err(ProgramError::MissingRequiredSignature);
     }
 
+    // ── PERC-9003: Verify PDA is owned by this program ──
+    if nft_pda.owner != program_id {
+        msg!("EmergencyBurn rejected: PositionNft PDA not owned by this program");
+        return Err(ProgramError::IllegalOwner);
+    }
+
     // ── Verify PDA state ──
     let (user_idx, nft_account_id_em, nft_mint_bytes_em) = {
         let pda_data = nft_pda.try_borrow_data()?;
@@ -572,6 +578,7 @@ fn process_emergency_burn(_program_id: &Pubkey, accounts: &[AccountInfo]) -> Pro
         if nft_state.magic != POSITION_NFT_MAGIC {
             return Err(ProgramError::InvalidAccountData);
         }
+        verify_pda_version(nft_state)?;
         if nft_state.slab != slab.key.to_bytes() {
             return Err(ProgramError::InvalidAccountData);
         }
@@ -582,6 +589,13 @@ fn process_emergency_burn(_program_id: &Pubkey, accounts: &[AccountInfo]) -> Pro
         (nft_state.user_idx, nft_state.account_id, nft_state.nft_mint)
         // pda_data Ref dropped here
     };
+
+    // ── PERC-9008: Verify PDA address matches expected derivation ──
+    let (expected_pda, _) = position_nft_pda(slab.key, user_idx, program_id);
+    if *nft_pda.key != expected_pda {
+        msg!("EmergencyBurn rejected: PDA address does not match expected derivation");
+        return Err(NftError::InvalidNftPda.into());
+    }
 
     // ── Verify position is liquidated (position_basis_q == 0) ──
     // EmergencyBurn is for positions that have been liquidated on-chain.
