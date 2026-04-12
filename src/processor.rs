@@ -547,7 +547,7 @@ fn process_burn_position_nft(program_id: &Pubkey, accounts: &[AccountInfo]) -> P
 // Tag 5: EmergencyBurn
 // ═══════════════════════════════════════════════════════════════
 
-fn process_emergency_burn(_program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+fn process_emergency_burn(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let accounts_iter = &mut accounts.iter();
 
     let holder = next_account_info(accounts_iter)?; // 0: signer (NFT holder)
@@ -555,7 +555,7 @@ fn process_emergency_burn(_program_id: &Pubkey, accounts: &[AccountInfo]) -> Pro
     let nft_mint = next_account_info(accounts_iter)?; // 2: NFT mint (writable)
     let holder_ata = next_account_info(accounts_iter)?; // 3: Holder's ATA (writable)
     let slab = next_account_info(accounts_iter)?; // 4: Slab (verify liquidation)
-    let _mint_auth = next_account_info(accounts_iter)?; // 5: Mint authority PDA
+    let mint_auth = next_account_info(accounts_iter)?; // 5: Mint authority PDA
     let _token_program = next_account_info(accounts_iter)?; // 6: Token-2022
 
     if !holder.is_signer {
@@ -634,6 +634,23 @@ fn process_emergency_burn(_program_id: &Pubkey, accounts: &[AccountInfo]) -> Pro
     invoke(
         &token2022::burn(holder_ata.key, nft_mint.key, holder.key, 1),
         &[holder_ata.clone(), nft_mint.clone(), holder.clone()],
+    )?;
+
+    // ── PERC-9032: Close the ATA (return rent to holder) ──
+    invoke(
+        &token2022::close_account(holder_ata.key, holder.key, holder.key),
+        &[holder_ata.clone(), holder.clone()],
+    )?;
+
+    // ── PERC-9060: Close the mint account (return rent to holder) ──
+    // Supply is now 0 after burn. The MintCloseAuthority extension designates
+    // mint_auth PDA as the close authority.
+    let (_, mint_auth_bump) = mint_authority_pda(program_id);
+    let mint_auth_seeds: &[&[u8]] = &[MINT_AUTHORITY_SEED, &[mint_auth_bump]];
+    invoke_signed(
+        &token2022::close_account(nft_mint.key, holder.key, mint_auth.key),
+        &[nft_mint.clone(), holder.clone(), mint_auth.clone()],
+        &[mint_auth_seeds],
     )?;
 
     // ── Close the PDA (return rent to holder) ──
