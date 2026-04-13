@@ -18,7 +18,7 @@ use percolator_nft::{
         POSITION_NFT_VERSION,
     },
     token2022::TOKEN_2022_PROGRAM_ID,
-    transfer_hook::EXECUTE_DISCRIMINATOR,
+    transfer_hook::{extra_account_metas_pda, EXECUTE_DISCRIMINATOR},
 };
 use solana_program::{account_info::AccountInfo, program_error::ProgramError, pubkey::Pubkey};
 use solana_sdk::pubkey::Pubkey as SdkPubkey;
@@ -1027,4 +1027,288 @@ fn build_burn_accounts<'a>(
         AccountInfo::new(auth_pk, false, false, auth_lamps, auth_data, sys_pk, false, 0),
         AccountInfo::new(token_pk, false, false, token_lamps, token_data, sys_pk, false, 0),
     ]
+}
+
+/// Build a minimal Token-2022 token account (165 bytes) for test purposes.
+/// Fields: mint [0..32], owner [32..64], amount [64..72], state [108].
+fn build_token_account_data(mint: &Pubkey, owner: &Pubkey, amount: u64) -> Vec<u8> {
+    let mut buf = vec![0u8; 165];
+    buf[0..32].copy_from_slice(mint.as_ref());
+    buf[32..64].copy_from_slice(owner.as_ref());
+    buf[64..72].copy_from_slice(&amount.to_le_bytes());
+    buf[108] = 1; // AccountState::Initialized
+    buf
+}
+
+/// Build PositionNft PDA data with full field control for transfer hook tests.
+fn make_pda_data_full(
+    slab_key: &Pubkey,
+    nft_mint_key: &Pubkey,
+    user_idx: u16,
+    account_id: u64,
+    entry_price_e6: u64,
+    is_long: u8,
+) -> Vec<u8> {
+    let mut buf = vec![0u8; POSITION_NFT_LEN];
+    buf[..8].copy_from_slice(&POSITION_NFT_MAGIC.to_le_bytes());
+    buf[8] = POSITION_NFT_VERSION;
+    // bump at [9] — left as 0 (not checked in execute)
+    buf[16..48].copy_from_slice(slab_key.as_ref());
+    buf[48..50].copy_from_slice(&user_idx.to_le_bytes());
+    buf[56..88].copy_from_slice(nft_mint_key.as_ref());
+    buf[88..96].copy_from_slice(&entry_price_e6.to_le_bytes());
+    // position_size at [96..104] — left as 0
+    buf[104] = is_long;
+    // account_id at [152..160]
+    buf[152..160].copy_from_slice(&account_id.to_le_bytes());
+    buf
+}
+
+// ════════════════════════════════════════════════════════════════
+// Transfer hook process_execute() pre-CPI guard tests
+//
+// These tests exercise the validation logic in process_execute()
+// that fires BEFORE any CPI call. The sysvar-based CPI caller
+// verification (verify_cpi_caller_is_token2022) requires runtime
+// support and is not testable here.
+// ════════════════════════════════════════════════════════════════
+
+/// Execute with amount != 1 must be rejected with InvalidInstructionData.
+#[test]
+fn test_execute_rejects_amount_not_one() {
+    use percolator_nft::transfer_hook::process_execute;
+
+    let program_id = Pubkey::new_unique();
+
+    // Minimal accounts — the amount check fires before any account validation.
+    let accounts: [AccountInfo; 0] = [];
+
+    let result = process_execute(&program_id, &accounts, 2);
+    assert_eq!(
+        result.unwrap_err(),
+        ProgramError::InvalidInstructionData,
+        "amount=2 must be rejected"
+    );
+
+    let result = process_execute(&program_id, &accounts, 0);
+    assert_eq!(
+        result.unwrap_err(),
+        ProgramError::InvalidInstructionData,
+        "amount=0 must be rejected"
+    );
+}
+
+/// Execute with wrong Instructions sysvar key must be rejected.
+#[test]
+fn test_execute_rejects_wrong_sysvar() {
+    use percolator_nft::transfer_hook::process_execute;
+
+    let program_id = Pubkey::new_unique();
+    let token_pk = Pubkey::new_from_array(TOKEN_2022_PROGRAM_ID.to_bytes());
+    let sys_pk = solana_program::system_program::id();
+    let percolator_pk = Pubkey::new_from_array(PERCOLATOR_MAINNET.to_bytes());
+
+    let nft_mint_pk = Pubkey::new_unique();
+    let slab_pk = Pubkey::new_unique();
+    let dest_wallet_pk = Pubkey::new_unique();
+    let fake_sysvar_pk = Pubkey::new_unique(); // NOT the real sysvar
+
+    let (pda_pk, _) = position_nft_pda(&slab_pk, 0, &program_id);
+    let (auth_pk, _) = mint_authority_pda(&program_id);
+    let (extra_metas_pk, _) = extra_account_metas_pda(&nft_mint_pk, &program_id);
+
+    let source_wallet_pk = Pubkey::new_unique();
+    let dest_ata_pk = Pubkey::new_unique();
+
+    let mut src_ata_data = build_token_account_data(&nft_mint_pk, &source_wallet_pk, 1);
+    let mut mint_data = vec![0u8; 82];
+    let mut dst_ata_data = build_token_account_data(&nft_mint_pk, &dest_wallet_pk, 0);
+    let mut dest_data: Vec<u8> = vec![];
+    let mut extra_data: Vec<u8> = vec![0u8; 32];
+    let mut pda_data = make_pda_data_full(&slab_pk, &nft_mint_pk, 0, 0, 50_000_000, 1);
+    let mut slab_data = build_v0_slab_with_position(1, 0, 500_000, 1_000_000, 0, 50_000_000, 0, 0, 60_000_000, 500);
+    let mut perc_data: Vec<u8> = vec![];
+    let mut auth_data: Vec<u8> = vec![];
+    let mut sysvar_data: Vec<u8> = vec![];
+
+    let mut l = [1_000_000u64; 10];
+
+    let accounts = [
+        AccountInfo::new(&source_wallet_pk, false, false, &mut l[0], &mut src_ata_data, &token_pk, false, 0),
+        AccountInfo::new(&nft_mint_pk, false, false, &mut l[1], &mut mint_data, &token_pk, false, 0),
+        AccountInfo::new(&dest_ata_pk, false, false, &mut l[2], &mut dst_ata_data, &token_pk, false, 0),
+        AccountInfo::new(&dest_wallet_pk, false, false, &mut l[3], &mut dest_data, &sys_pk, false, 0),
+        AccountInfo::new(&extra_metas_pk, false, false, &mut l[4], &mut extra_data, &program_id, false, 0),
+        AccountInfo::new(&pda_pk, false, true, &mut l[5], &mut pda_data, &program_id, false, 0),
+        AccountInfo::new(&slab_pk, false, false, &mut l[6], &mut slab_data, &percolator_pk, false, 0),
+        AccountInfo::new(&percolator_pk, false, false, &mut l[7], &mut perc_data, &sys_pk, false, 0),
+        AccountInfo::new(&auth_pk, false, false, &mut l[8], &mut auth_data, &sys_pk, false, 0),
+        AccountInfo::new(&fake_sysvar_pk, false, false, &mut l[9], &mut sysvar_data, &sys_pk, false, 0),
+    ];
+
+    let result = process_execute(&program_id, &accounts, 1);
+    let err = result.unwrap_err();
+    let expected: ProgramError = NftError::UnauthorizedDirectInvocation.into();
+    assert_eq!(err, expected, "Wrong sysvar key must be rejected with UnauthorizedDirectInvocation");
+}
+
+/// Execute with source ATA not owned by Token-2022 must be rejected.
+#[test]
+fn test_execute_rejects_source_ata_wrong_owner() {
+    use percolator_nft::transfer_hook::process_execute;
+
+    let program_id = Pubkey::new_unique();
+    let token_pk = Pubkey::new_from_array(TOKEN_2022_PROGRAM_ID.to_bytes());
+    let sys_pk = solana_program::system_program::id();
+    let sysvar_ix_pk = solana_program::sysvar::instructions::id();
+    let percolator_pk = Pubkey::new_from_array(PERCOLATOR_MAINNET.to_bytes());
+
+    let nft_mint_pk = Pubkey::new_unique();
+    let slab_pk = Pubkey::new_unique();
+    let dest_wallet_pk = Pubkey::new_unique();
+    let source_wallet_pk = Pubkey::new_unique();
+    let dest_ata_pk = Pubkey::new_unique();
+
+    let (pda_pk, _) = position_nft_pda(&slab_pk, 0, &program_id);
+    let (auth_pk, _) = mint_authority_pda(&program_id);
+    let (extra_metas_pk, _) = extra_account_metas_pda(&nft_mint_pk, &program_id);
+
+    let mut src_ata_data = build_token_account_data(&nft_mint_pk, &source_wallet_pk, 1);
+    let mut mint_data = vec![0u8; 82];
+    let mut dst_ata_data = build_token_account_data(&nft_mint_pk, &dest_wallet_pk, 0);
+    let mut dest_data: Vec<u8> = vec![];
+    let mut extra_data: Vec<u8> = vec![0u8; 32];
+    let mut pda_data = make_pda_data_full(&slab_pk, &nft_mint_pk, 0, 0, 50_000_000, 1);
+    let mut slab_data = build_v0_slab_with_position(1, 0, 500_000, 1_000_000, 0, 50_000_000, 0, 0, 60_000_000, 500);
+    let mut perc_data: Vec<u8> = vec![];
+    let mut auth_data: Vec<u8> = vec![];
+    let mut sysvar_data: Vec<u8> = vec![];
+
+    let mut l = [1_000_000u64; 10];
+
+    let accounts = [
+        // Source ATA owned by sys_pk (wrong!) instead of token_pk
+        AccountInfo::new(&source_wallet_pk, false, false, &mut l[0], &mut src_ata_data, &sys_pk, false, 0),
+        AccountInfo::new(&nft_mint_pk, false, false, &mut l[1], &mut mint_data, &token_pk, false, 0),
+        AccountInfo::new(&dest_ata_pk, false, false, &mut l[2], &mut dst_ata_data, &token_pk, false, 0),
+        AccountInfo::new(&dest_wallet_pk, false, false, &mut l[3], &mut dest_data, &sys_pk, false, 0),
+        AccountInfo::new(&extra_metas_pk, false, false, &mut l[4], &mut extra_data, &program_id, false, 0),
+        AccountInfo::new(&pda_pk, false, true, &mut l[5], &mut pda_data, &program_id, false, 0),
+        AccountInfo::new(&slab_pk, false, false, &mut l[6], &mut slab_data, &percolator_pk, false, 0),
+        AccountInfo::new(&percolator_pk, false, false, &mut l[7], &mut perc_data, &sys_pk, false, 0),
+        AccountInfo::new(&auth_pk, false, false, &mut l[8], &mut auth_data, &sys_pk, false, 0),
+        AccountInfo::new(&sysvar_ix_pk, false, false, &mut l[9], &mut sysvar_data, &sys_pk, false, 0),
+    ];
+
+    let result = process_execute(&program_id, &accounts, 1);
+    let err = result.unwrap_err();
+    let expected: ProgramError = NftError::InvalidTokenAccount.into();
+    assert_eq!(err, expected, "Source ATA with wrong owner must be rejected");
+}
+
+/// Execute with NFT PDA not owned by this program must be rejected.
+#[test]
+fn test_execute_rejects_nft_pda_wrong_owner() {
+    use percolator_nft::transfer_hook::process_execute;
+
+    let program_id = Pubkey::new_unique();
+    let token_pk = Pubkey::new_from_array(TOKEN_2022_PROGRAM_ID.to_bytes());
+    let sys_pk = solana_program::system_program::id();
+    let sysvar_ix_pk = solana_program::sysvar::instructions::id();
+    let percolator_pk = Pubkey::new_from_array(PERCOLATOR_MAINNET.to_bytes());
+
+    let nft_mint_pk = Pubkey::new_unique();
+    let slab_pk = Pubkey::new_unique();
+    let dest_wallet_pk = Pubkey::new_unique();
+    let source_wallet_pk = Pubkey::new_unique();
+    let dest_ata_pk = Pubkey::new_unique();
+
+    let (pda_pk, _) = position_nft_pda(&slab_pk, 0, &program_id);
+    let (auth_pk, _) = mint_authority_pda(&program_id);
+    let (extra_metas_pk, _) = extra_account_metas_pda(&nft_mint_pk, &program_id);
+
+    let mut src_ata_data = build_token_account_data(&nft_mint_pk, &source_wallet_pk, 1);
+    let mut mint_data = vec![0u8; 82];
+    let mut dst_ata_data = build_token_account_data(&nft_mint_pk, &dest_wallet_pk, 0);
+    let mut dest_data: Vec<u8> = vec![];
+    let mut extra_data: Vec<u8> = vec![0u8; 32];
+    let mut pda_data = make_pda_data_full(&slab_pk, &nft_mint_pk, 0, 0, 50_000_000, 1);
+    let mut slab_data = build_v0_slab_with_position(1, 0, 500_000, 1_000_000, 0, 50_000_000, 0, 0, 60_000_000, 500);
+    let mut perc_data: Vec<u8> = vec![];
+    let mut auth_data: Vec<u8> = vec![];
+    let mut sysvar_data: Vec<u8> = vec![];
+
+    let mut l = [1_000_000u64; 10];
+
+    let accounts = [
+        AccountInfo::new(&source_wallet_pk, false, false, &mut l[0], &mut src_ata_data, &token_pk, false, 0),
+        AccountInfo::new(&nft_mint_pk, false, false, &mut l[1], &mut mint_data, &token_pk, false, 0),
+        AccountInfo::new(&dest_ata_pk, false, false, &mut l[2], &mut dst_ata_data, &token_pk, false, 0),
+        AccountInfo::new(&dest_wallet_pk, false, false, &mut l[3], &mut dest_data, &sys_pk, false, 0),
+        AccountInfo::new(&extra_metas_pk, false, false, &mut l[4], &mut extra_data, &program_id, false, 0),
+        // NFT PDA owned by sys_pk (wrong!) instead of program_id
+        AccountInfo::new(&pda_pk, false, true, &mut l[5], &mut pda_data, &sys_pk, false, 0),
+        AccountInfo::new(&slab_pk, false, false, &mut l[6], &mut slab_data, &percolator_pk, false, 0),
+        AccountInfo::new(&percolator_pk, false, false, &mut l[7], &mut perc_data, &sys_pk, false, 0),
+        AccountInfo::new(&auth_pk, false, false, &mut l[8], &mut auth_data, &sys_pk, false, 0),
+        AccountInfo::new(&sysvar_ix_pk, false, false, &mut l[9], &mut sysvar_data, &sys_pk, false, 0),
+    ];
+
+    let result = process_execute(&program_id, &accounts, 1);
+    let err = result.unwrap_err();
+    assert_eq!(err, ProgramError::IllegalOwner, "NFT PDA with wrong owner must be rejected");
+}
+
+/// Execute with wrong slab owner must be rejected with InvalidSlabOwner.
+#[test]
+fn test_execute_rejects_slab_wrong_owner() {
+    use percolator_nft::transfer_hook::process_execute;
+
+    let program_id = Pubkey::new_unique();
+    let token_pk = Pubkey::new_from_array(TOKEN_2022_PROGRAM_ID.to_bytes());
+    let sys_pk = solana_program::system_program::id();
+    let sysvar_ix_pk = solana_program::sysvar::instructions::id();
+    let fake_percolator_pk = Pubkey::new_unique(); // NOT a known Percolator
+
+    let nft_mint_pk = Pubkey::new_unique();
+    let slab_pk = Pubkey::new_unique();
+    let dest_wallet_pk = Pubkey::new_unique();
+    let source_wallet_pk = Pubkey::new_unique();
+    let dest_ata_pk = Pubkey::new_unique();
+
+    let (pda_pk, _) = position_nft_pda(&slab_pk, 0, &program_id);
+    let (auth_pk, _) = mint_authority_pda(&program_id);
+    let (extra_metas_pk, _) = extra_account_metas_pda(&nft_mint_pk, &program_id);
+
+    let mut src_ata_data = build_token_account_data(&nft_mint_pk, &source_wallet_pk, 1);
+    let mut mint_data = vec![0u8; 82];
+    let mut dst_ata_data = build_token_account_data(&nft_mint_pk, &dest_wallet_pk, 0);
+    let mut dest_data: Vec<u8> = vec![];
+    let mut extra_data: Vec<u8> = vec![0u8; 32];
+    let mut pda_data = make_pda_data_full(&slab_pk, &nft_mint_pk, 0, 0, 50_000_000, 1);
+    let mut slab_data = build_v0_slab_with_position(1, 0, 500_000, 1_000_000, 0, 50_000_000, 0, 0, 60_000_000, 500);
+    let mut perc_data: Vec<u8> = vec![];
+    let mut auth_data: Vec<u8> = vec![];
+    let mut sysvar_data: Vec<u8> = vec![];
+
+    let mut l = [1_000_000u64; 10];
+
+    let accounts = [
+        AccountInfo::new(&source_wallet_pk, false, false, &mut l[0], &mut src_ata_data, &token_pk, false, 0),
+        AccountInfo::new(&nft_mint_pk, false, false, &mut l[1], &mut mint_data, &token_pk, false, 0),
+        AccountInfo::new(&dest_ata_pk, false, false, &mut l[2], &mut dst_ata_data, &token_pk, false, 0),
+        AccountInfo::new(&dest_wallet_pk, false, false, &mut l[3], &mut dest_data, &sys_pk, false, 0),
+        AccountInfo::new(&extra_metas_pk, false, false, &mut l[4], &mut extra_data, &program_id, false, 0),
+        AccountInfo::new(&pda_pk, false, true, &mut l[5], &mut pda_data, &program_id, false, 0),
+        // Slab owned by fake_percolator (wrong!)
+        AccountInfo::new(&slab_pk, false, false, &mut l[6], &mut slab_data, &fake_percolator_pk, false, 0),
+        AccountInfo::new(&fake_percolator_pk, false, false, &mut l[7], &mut perc_data, &sys_pk, false, 0),
+        AccountInfo::new(&auth_pk, false, false, &mut l[8], &mut auth_data, &sys_pk, false, 0),
+        AccountInfo::new(&sysvar_ix_pk, false, false, &mut l[9], &mut sysvar_data, &sys_pk, false, 0),
+    ];
+
+    let result = process_execute(&program_id, &accounts, 1);
+    let err = result.unwrap_err();
+    let expected: ProgramError = NftError::InvalidSlabOwner.into();
+    assert_eq!(err, expected, "Slab with unknown owner must be rejected");
 }
