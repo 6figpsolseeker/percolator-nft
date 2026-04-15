@@ -923,6 +923,181 @@ fn test_emergency_burn_tag_stability() {
     }
 }
 
+/// EmergencyBurn with an open position (position_basis_q != 0) must be rejected.
+#[test]
+fn test_emergency_burn_open_position_rejected() {
+    use percolator_nft::processor::process;
+
+    let program_id = SdkPubkey::new_unique();
+    let holder_key = SdkPubkey::new_unique();
+    let slab_key = SdkPubkey::new_unique();
+    let nft_mint_key = SdkPubkey::new_unique();
+
+    let pda_data_buf = make_pda_data(&slab_key, &nft_mint_key);
+
+    // Slab: slot 0 allocated, size=1_000_000 (position_basis_q != 0), kind=0 (User).
+    let slab_data = build_v0_slab_with_position(
+        1, 0, 500_000, 1_000_000, 0, 50_000_000_000, 0, 0, 60_000_000_000, 500,
+    );
+
+    let (holder_pk, pda_pk, nft_mint_pk, slab_pk, auth_pk, token_pk, percolator_pk, prog_pk, sys_pk) =
+        build_keys(&program_id, &holder_key, &slab_key, &nft_mint_key);
+
+    let mut holder_lamps = 1_000_000u64;
+    let mut pda_lamps = 1_000_000u64;
+    let mut mint_lamps = 1_000_000u64;
+    let mut ata_lamps = 1_000_000u64;
+    let mut slab_lamps = 1_000_000u64;
+    let mut auth_lamps = 0u64;
+    let mut token_lamps = 0u64;
+
+    let mut holder_data: Vec<u8> = vec![];
+    let mut pda_buf = pda_data_buf;
+    let mut mint_data = vec![0u8; 82];
+    let mut ata_data = vec![0u8; 72];
+    let mut slab_buf = slab_data;
+    let mut auth_data: Vec<u8> = vec![];
+    let mut token_data: Vec<u8> = vec![];
+
+    let token_pk_ref = Pubkey::new_from_array(TOKEN_2022_PROGRAM_ID.to_bytes());
+
+    let accounts = build_burn_accounts(
+        &holder_pk, &pda_pk, &nft_mint_pk, &slab_pk, &auth_pk, &token_pk,
+        &percolator_pk, &prog_pk, &sys_pk, &token_pk_ref,
+        &mut holder_lamps, &mut pda_lamps, &mut mint_lamps, &mut ata_lamps,
+        &mut slab_lamps, &mut auth_lamps, &mut token_lamps,
+        &mut holder_data, &mut pda_buf, &mut mint_data, &mut ata_data,
+        &mut slab_buf, &mut auth_data, &mut token_data,
+    );
+
+    // Tag 5 = EmergencyBurn
+    let result = process(&prog_pk, &accounts, &[5u8]);
+    let expected: ProgramError = NftError::PositionNotOpen.into();
+    assert_eq!(
+        result.unwrap_err(),
+        expected,
+        "EmergencyBurn with open position (position_basis_q != 0) must return PositionNotOpen"
+    );
+}
+
+/// EmergencyBurn with a liquidated position (position_basis_q == 0) must pass
+/// the position guard and proceed to ATA validation or CPI.
+#[test]
+fn test_emergency_burn_liquidated_position_passes_guard() {
+    use percolator_nft::processor::process;
+
+    let program_id = SdkPubkey::new_unique();
+    let holder_key = SdkPubkey::new_unique();
+    let slab_key = SdkPubkey::new_unique();
+    let nft_mint_key = SdkPubkey::new_unique();
+
+    let pda_data_buf = make_pda_data(&slab_key, &nft_mint_key);
+
+    // Slab: slot 0 allocated, size=0 (position_basis_q == 0 → liquidated/flat).
+    // collateral=100 remaining (EmergencyBurn allows residual collateral).
+    let slab_data = build_v0_slab_with_position(
+        1, 0, 100, 0, 0, 50_000_000_000, 0, 0, 60_000_000_000, 500,
+    );
+
+    let (holder_pk, pda_pk, nft_mint_pk, slab_pk, auth_pk, token_pk, percolator_pk, prog_pk, sys_pk) =
+        build_keys(&program_id, &holder_key, &slab_key, &nft_mint_key);
+
+    let mut holder_lamps = 1_000_000u64;
+    let mut pda_lamps = 1_000_000u64;
+    let mut mint_lamps = 1_000_000u64;
+    let mut ata_lamps = 1_000_000u64;
+    let mut slab_lamps = 1_000_000u64;
+    let mut auth_lamps = 0u64;
+    let mut token_lamps = 0u64;
+
+    let mut holder_data: Vec<u8> = vec![];
+    let mut pda_buf = pda_data_buf;
+    let mut mint_data = vec![0u8; 82];
+    let mut ata_data = vec![0u8; 72];
+    let mut slab_buf = slab_data;
+    let mut auth_data: Vec<u8> = vec![];
+    let mut token_data: Vec<u8> = vec![];
+
+    let token_pk_ref = Pubkey::new_from_array(TOKEN_2022_PROGRAM_ID.to_bytes());
+
+    let accounts = build_burn_accounts(
+        &holder_pk, &pda_pk, &nft_mint_pk, &slab_pk, &auth_pk, &token_pk,
+        &percolator_pk, &prog_pk, &sys_pk, &token_pk_ref,
+        &mut holder_lamps, &mut pda_lamps, &mut mint_lamps, &mut ata_lamps,
+        &mut slab_lamps, &mut auth_lamps, &mut token_lamps,
+        &mut holder_data, &mut pda_buf, &mut mint_data, &mut ata_data,
+        &mut slab_buf, &mut auth_data, &mut token_data,
+    );
+
+    let result = process(&prog_pk, &accounts, &[5u8]);
+    // Must NOT be PositionNotOpen (guard passed)
+    let not_open: ProgramError = NftError::PositionNotOpen.into();
+    if let Err(e) = &result {
+        assert_ne!(
+            *e, not_open,
+            "Liquidated position (position_basis_q == 0) must not return PositionNotOpen"
+        );
+    }
+    // OK or CPI-level error is acceptable — we only test the pre-CPI guards here
+}
+
+/// EmergencyBurn with account_id mismatch must be rejected.
+#[test]
+fn test_emergency_burn_account_id_mismatch_rejected() {
+    use percolator_nft::processor::process;
+
+    let program_id = SdkPubkey::new_unique();
+    let holder_key = SdkPubkey::new_unique();
+    let slab_key = SdkPubkey::new_unique();
+    let nft_mint_key = SdkPubkey::new_unique();
+
+    // PDA data has account_id=0 (from make_pda_data default)
+    let pda_data_buf = make_pda_data(&slab_key, &nft_mint_key);
+
+    // Slab: account_id=99 (differs from PDA's 0)
+    let slab_data = build_v0_slab_with_position(
+        1, 0, 0, 0, 0, 50_000_000_000, 0, 99, 60_000_000_000, 500,
+    );
+
+    let (holder_pk, pda_pk, nft_mint_pk, slab_pk, auth_pk, token_pk, percolator_pk, prog_pk, sys_pk) =
+        build_keys(&program_id, &holder_key, &slab_key, &nft_mint_key);
+
+    let mut holder_lamps = 1_000_000u64;
+    let mut pda_lamps = 1_000_000u64;
+    let mut mint_lamps = 1_000_000u64;
+    let mut ata_lamps = 1_000_000u64;
+    let mut slab_lamps = 1_000_000u64;
+    let mut auth_lamps = 0u64;
+    let mut token_lamps = 0u64;
+
+    let mut holder_data: Vec<u8> = vec![];
+    let mut pda_buf = pda_data_buf;
+    let mut mint_data = vec![0u8; 82];
+    let mut ata_data = vec![0u8; 72];
+    let mut slab_buf = slab_data;
+    let mut auth_data: Vec<u8> = vec![];
+    let mut token_data: Vec<u8> = vec![];
+
+    let token_pk_ref = Pubkey::new_from_array(TOKEN_2022_PROGRAM_ID.to_bytes());
+
+    let accounts = build_burn_accounts(
+        &holder_pk, &pda_pk, &nft_mint_pk, &slab_pk, &auth_pk, &token_pk,
+        &percolator_pk, &prog_pk, &sys_pk, &token_pk_ref,
+        &mut holder_lamps, &mut pda_lamps, &mut mint_lamps, &mut ata_lamps,
+        &mut slab_lamps, &mut auth_lamps, &mut token_lamps,
+        &mut holder_data, &mut pda_buf, &mut mint_data, &mut ata_data,
+        &mut slab_buf, &mut auth_data, &mut token_data,
+    );
+
+    let result = process(&prog_pk, &accounts, &[5u8]);
+    let expected: ProgramError = NftError::InvalidAccountId.into();
+    assert_eq!(
+        result.unwrap_err(),
+        expected,
+        "EmergencyBurn with account_id mismatch must return InvalidAccountId"
+    );
+}
+
 // ════════════════════════════════════════════════════════════════
 // Mint instruction data format
 // ════════════════════════════════════════════════════════════════
